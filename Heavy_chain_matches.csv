@@ -1,0 +1,5 @@
+"","Link","Vaccine","Disease","Subject","Isotype","cdr3_aa_heavy","v_call_heavy.x","j_call_heavy","cdr3_aa_light.x","v_call_light.x","j_call_light","sample","cell_id","v_call_light.y","v_call_heavy.y","cdr3_aa_light.y","duplicate_count_light","duplicate_count_heavy"
+"1","https://doi.org/10.1038/s41586-022-05371-z","None","CMV","Donor-4","All","ARDYLDAFDI","IGHV1-46*01","IGHJ3*02","QQYGSSPWT","IGKV3-20*01","IGKJ1*01","P1_IgM","D12","IGLV2-11*00","IGHV1-69*00","CSYAGSTSV",615,212
+"2","https://doi.org/10.1016/j.cell.2019.11.003","None","HIV","Donor-45","All","ARDYLDAFDI","IGHV1-69*13","IGHJ3*02","QQYGSSWT","IGKV3-20*01","IGKJ1*01","P1_IgM","D12","IGLV2-11*00","IGHV1-69*00","CSYAGSTSV",615,212
+"3","https://pubmed.ncbi.nlm.nih.gov/37368240/","SARS-COV-2","None","C004","All","ARDYLDAFDI","IGHV3-15*01","IGHJ3*02","GTWDSSLSAGHWV","IGLV1-51*02","IGLJ3*02","P1_IgM","D12","IGLV2-11*00","IGHV1-69*00","CSYAGSTSV",615,212
+"4","https://pubmed.ncbi.nlm.nih.gov/37368240/","SARS-COV-2","None","C004","All","ARDYLDAFDI","IGHV3-30*04","IGHJ3*02","GTWDSSLSAGHWV","IGLV1-51*02","IGLJ3*02","P1_IgM","D12","IGLV2-11*00","IGHV1-69*00","CSYAGSTSV",615,212

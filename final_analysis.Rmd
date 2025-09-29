@@ -1,0 +1,1903 @@
+---
+title: "<center> Analysis of cN1A-reactive BCR sequences with Immunarch <center>"
+author: "Nataliya Slater"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+if (!require("immunarch")) {
+  install.packages("immunarch")
+  library(immunarch)
+} else {
+  library(immunarch)
+}
+
+if (!requireNamespace("assertthat", quietly = TRUE)) install.packages("assertthat")
+library(assertthat)
+
+library(tidyr)
+library(dplyr)
+library(stringr)
+library(ggpubr)
+library(purrr)
+library(ggplot2)
+library(broom)
+
+# Install Bioconductor packages if not already installed
+if (!requireNamespace("BiocManager", quietly = TRUE))
+    install.packages("BiocManager")
+
+
+```
+
+IgM sequences were filtered to include only expanded sequences that appear in at least two wells. 
+
+##Immunarch data loading
+
+```{r input_data_immunarch}
+
+file_path <- "filtered_input_data"
+
+immdata <- repLoad(file_path)
+
+immdata_ibm <- repFilter(immdata, .method = "by.meta", .query = list(condition = include("IBM")))
+
+immdata_ibm_igg <- repFilter(immdata_ibm, .method = "by.meta", .query = list(Sample = include(c("P1_IgG", "P28_IgG"))))
+
+immdata_ibm_igm <- repFilter(immdata_ibm, .method = "by.meta", .query = list(Sample = include(c("P1_IgM", "P28_IgM", "P34_IgM"))))
+
+```
+
+##Load data as a dataframe
+
+```{r input_data_dataframe}
+
+# Step 1: List all .tsv files except those starting with "metadata"
+file_list <- list.files(path = file_path, pattern = "\\.tsv$", full.names = TRUE)
+file_list <- file_list[!grepl("^metadata.*\\.tsv$", basename(file_list))]
+
+samples <- list()
+
+IBM <- list()
+
+#add "isotype" column based on c_call
+
+for (file in file_list) {
+  df_name <- make.names(tools::file_path_sans_ext(basename(file)))  
+  df <- read.delim(file, sep = "\t")
+  df$isotype <- case_when(
+    grepl("^IGHG", df$c_call) ~ "IgG",
+    grepl("^IGHD", df$c_call) ~ "IgD",
+    grepl("^IGHM", df$c_call) ~ "IgM",
+    grepl("^IGHA", df$c_call) ~ "IgA",
+    grepl("^IGHE", df$c_call) ~ "IgE",
+    TRUE ~ df$c_call  
+  )
+  
+  samples[[df_name]] <- df
+}
+
+df_combined <- bind_rows(lapply(names(samples), function(sample_name) {
+  df <- samples[[sample_name]]
+  if (is.data.frame(df)) {
+    #df <- df[, common_cols, drop = FALSE]
+    df <- data.frame(lapply(df, as.character), stringsAsFactors = FALSE)  # avoid type conflict
+    df$sample <- sample_name
+    return(df)  
+  }
+}))
+
+#filter out unproductive sequences
+
+df_combined <- df_combined %>% filter(productive == TRUE)
+
+#add a condition column based on sample name to create two groups
+
+df_combined <- df_combined %>%
+  mutate(condition = case_when(
+    str_starts(sample, "HC") ~ "HC",
+    str_starts(sample, "P") ~ "IBM",
+    TRUE ~ "NA"
+  ))
+
+df_combined <- df_combined %>%
+  mutate(
+    chain_type = case_when(
+      str_detect(v_call, "^IGH") ~ "heavy",
+      str_detect(v_call, "^IGK") ~ "kappa",
+      str_detect(v_call, "^IGL") ~ "lambda",
+      TRUE ~ NA))
+
+#add a v_family column so a direct comparison of v genes can be conducted between IBM and HC
+
+df_combined$v_family <- gsub("^([A-Z]+[0-9]+).*", "\\1", df_combined$v_call)
+
+#create directories for outputs
+
+dir.create("output_files", showWarnings = FALSE)
+
+dir.create("figures", showWarnings = FALSE)
+
+
+```
+
+```{r dataset_summary}
+
+samples <- c("P1-IgG", "P1-IgM", "P28-IgG", "P28-IgM", "P34-IgM")
+
+isotype <- c("IgG", "IgM", "IgG", "IgM", "IgM")
+
+cells_sorted <- c(95, 95, 95, 95, 91)
+
+df_combined %>%
+  group_by(sample) %>%
+  summarise(n_unique_cells = n_distinct(cell_id))
+
+cells_sequenced_after_filtering <- c(86, 64, 55, 21, 18)
+
+df_combined %>%
+  group_by(sample, productive) %>%
+  summarise(n_unique_cells = n_distinct(cell_id))
+
+cells_with_productive_bcr <- c(70, 64, 55, 18, 14)
+
+summary_df <- data.frame(samples, isotype, cells_sorted, cells_sequenced_after_filtering, cells_with_productive_bcr)
+
+summary_df
+
+```
+
+```{r isotype_distr}
+
+df_plot <- df_combined %>% filter(condition == "IBM") %>%
+  filter(nchar(isotype) == 3) #removes all light chains
+
+df_plot <- df_plot %>%
+  distinct(sample, isotype, cell_id) %>% #unduplicates some wells with two heavy chains
+  group_by(sample, isotype) %>%
+  summarise(count = n(), .groups = "drop") 
+
+
+p0 <- df_plot %>%
+  ggplot(aes(x = isotype, y = count, fill = sample)) +
+  geom_bar(stat = "identity", colour = "black") +  
+  facet_wrap(~ isotype, scales = "free_x") +  
+  labs(title = "",
+       x = "",
+       y = "Cell Count") +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 0, hjust = 1))
+
+
+p0
+
+ggsave("figures/seq_isotype.png", p0, width = 6, height = 4)
+
+```
+
+```{r igg_subtypes_with_fishers}
+
+df_frac <- df_combined %>%
+  filter(productive == TRUE, grepl("^IGHG", c_call)) %>%
+  mutate(c_call = gsub("\\*00", "", c_call)) %>%
+  dplyr::count(condition, c_call) %>%
+  group_by(condition) %>%
+  mutate(fraction = n / sum(n)) %>%
+  ungroup()
+
+
+allele_data <- data.frame(
+  condition = df_frac$condition,
+  allele = df_frac$c_call,
+  count = df_frac$n
+)
+
+total_counts <- df_frac %>%
+  group_by(condition) %>%
+  summarise(total = sum(n), .groups = "drop")
+
+allele_data <- merge(allele_data, total_counts, by = "condition")
+
+allele_wide <- allele_data %>%
+  select(condition, allele, count) %>%   # only need these columns for pivot
+  pivot_wider(
+    names_from = condition,
+    values_from = count,
+    values_fill = 0   # fill missing combinations with 0
+  )
+
+
+allele_wide <- allele_wide %>%
+  left_join(
+    total_counts %>% rename(HC_total = total) %>% filter(condition == "HC") %>% select(HC_total),
+    by = character()  # cross join
+  ) %>%
+  left_join(
+    total_counts %>% rename(IBM_total = total) %>% filter(condition == "IBM") %>% select(IBM_total),
+    by = character()
+  )
+
+
+fisher_results <- allele_wide %>%
+  rowwise() %>%
+  mutate(
+    p_value = fisher.test(
+      matrix(
+        c(HC, HC_total - HC, IBM, IBM_total - IBM),
+        nrow = 2
+      )
+    )$p.value
+  ) %>%
+  ungroup() %>%
+  mutate(p_adj = p.adjust(p_value, method = "fdr"))
+
+```
+
+```{r igg_subtypes_plot}
+
+manual_label <- data.frame(
+  c_call = "IGHG3",   # must match x-axis value
+  y = 0.4,              # set y above max bar
+   label = sprintf("p = %.4f", fisher_results$p_adj[3]))
+
+df_frac$condition <- factor(df_frac$condition, levels = c("IBM", "HC"))
+
+
+p00 <- ggplot(df_frac, aes(x = c_call, y = fraction, fill = condition)) +
+  geom_col(position = position_dodge(width = 0.9)) +
+  geom_text(
+    aes(label = scales::percent(fraction, accuracy = 1)),
+    position = position_dodge(width = 0.9),
+    vjust = -0.2,
+    size = 4
+  ) +
+  geom_text(
+    data = manual_label,
+    aes(x = c_call, y = y, label = label),
+    inherit.aes = FALSE,
+    size = 3,
+    vjust = 0
+  )+
+  labs(
+    title = "",
+    x = "",
+    y = "Allele Fraction"
+  ) +
+  theme_bw() +
+  theme(
+    axis.title.y = element_text(size = 14),
+    axis.text.x = element_text(size = 12),
+    legend.title = element_blank()
+  )
+
+p00
+
+ggsave("figures/igg_isotype.png", p00, width = 6, height = 4)
+```
+
+```{r igg3_analysis}
+
+df_igg3 <- df_combined %>% filter(condition == "IBM") %>% filter(grepl("IGHG3", c_call))
+
+table(df_igg3$sample)
+
+```
+#IGHV alleles were compared between HC and IBM.
+
+
+```{r ighv_usage_allele_comparison}
+
+immdata_ighv <- repFilter(immdata, .method = "by.clonotype", 
+                          .query = list(V.name = include("IGHV")),
+                          .match = "startswith")
+
+gu_ighv <- geneUsage(
+immdata_ighv$data,
+.gene = "hs.IGHV",
+.ambig = "inc",
+.type = "allele",
+.norm = TRUE
+)
+
+#select only those alleles that are present in IBM samples
+gu_ighv_filtered <- gu_ighv %>%
+  filter(
+    rowSums(!is.na(select(., starts_with("P")))  & select(., starts_with("P"))  > 0) > 0
+  )
+
+p1 <- vis(gu_ighv_filtered, 
+    .by = "condition",
+    .meta = immdata$meta)
+
+p1 + scale_fill_manual(values = c("HC" = "blue", "IBM" = "red"))
+
+#ggsave("figures/IGHV_gene_usage_allele.png", p1, width = 8, height = 4)
+
+```
+
+```{r ighv_usage_ibm}
+
+immdata_ighv_ibm <- repFilter(immdata_ibm, .method = "by.clonotype", 
+                          .query = list(V.name = include("IGHV")),
+                          .match = "startswith")
+
+gu_ibm <- geneUsage(
+immdata_ighv_ibm$data,
+.gene = "hs.IGHV",
+.ambig = "inc",
+.type = "allele",
+.norm = TRUE
+)
+
+p2 <- vis(gu_ibm) + labs(x = "")
+p2
+
+ggsave("figures/IGHV_gene_usage_allele.png", p2, width = 6, height = 4)
+
+```
+
+```{r ibm_spectratype}
+
+#only 3 samples can be resolved
+
+p1_igg <- vis(spectratype(immdata_ibm$data[[1]], .quant = "id", .col = "aa+v"))
+
+p1_igm <- vis(spectratype(immdata_ibm$data[[2]], .quant = "id", .col = "aa+v"))
+
+p28_igg<- vis(spectratype(immdata_ibm$data[[4]], .quant = "id", .col = "aa+v"))
+
+p1_igm
+
+p1_igg
+
+p1_igm + p1_igg + p28_igg
+
+```
+
+
+```{r ighv_usage_ibm_pca}
+
+imm_cl_pca <- geneUsageAnalysis(gu_ibm, "js+pca+kmeans", .k = 3, .verbose = F)
+
+p3 <- vis(imm_cl_pca, .plot = "clust")
+
+p3
+
+ggsave("figures/IGHV_gene_usage_clusters.png", p3, width = 6, height = 4)
+
+
+```
+
+
+```{r light_chain_alleles}
+
+immdata_iglv_ibm <- repFilter(immdata_ibm, .method = "by.clonotype", 
+                          .query = list(V.name = include(c("IGLV", "IGKV"))),
+                          .match = "startswith")
+
+gu_ibm_light <- geneUsage(
+immdata_iglv_ibm$data,
+#.gene = "hs.IGHV",
+.ambig = "inc",
+.type = "allele",
+.norm = TRUE
+)
+
+p2_light <- vis(gu_ibm_light) + labs(x = "")
+p2_light
+
+ggsave("figures/light_gene_usage_allele.png", p2_light, width = 6, height = 4)
+
+```
+
+```{r light_chain_genes_pca}
+
+imm_cl_pca_light <- geneUsageAnalysis(gu_ibm_light, "js+pca+kmeans", .k = 3, .verbose = F)
+
+p3_light <- vis(imm_cl_pca_light, .plot = "clust")
+
+p3_light
+
+ggsave("figures/light_gene_usage_clusters.png", p3_light, width = 6, height = 4)
+
+```
+
+
+```{r ighj_allele_usage_comparison}
+
+immdata_ighj <- repFilter(immdata, .method = "by.clonotype", 
+                          .query = list(J.name = include("IGHJ")),
+                          .match = "startswith")
+
+gu_ighj <- geneUsage(
+immdata_ighj$data,
+.gene = "hs.IGHJ",
+.ambig = "inc",
+.type = "allele",
+.norm = TRUE
+)
+
+gu_ighj_filtered <- gu_ighj %>%
+  filter(
+    rowSums(!is.na(select(., starts_with("P")))  & select(., starts_with("P"))  > 0) > 0
+  )
+
+
+p4 <- vis(gu_ighj_filtered, 
+    .by = "condition", 
+    .meta = immdata$meta) +
+  labs(x = "", 
+       title = "")
+
+p4 + scale_fill_manual(values = c("HC" = "blue", "IBM" = "red"))
+
+ggsave("figures/IGHJ_gene_usage_allele.png", p4, width = 8, height = 4)
+
+```
+
+```{r ighv_usage_family_fraction}
+
+gu_ighv <- geneUsage(
+immdata$data,
+.gene = "hs.IGHV",
+.ambig = "inc",
+.type = "family",
+.norm = TRUE
+)
+
+gu_ighv_long <- gu_ighv %>%
+  pivot_longer(
+    cols = -Names,
+    names_to = "Sample",
+    values_to = "Count"
+  ) %>% drop_na(Count)
+
+gu_ighv_long$Gene <- case_when(str_detect(gu_ighv_long$Names, "IGHV") ~ "IGHV", 
+                               str_detect(gu_ighv_long$Names, "IGKV") ~ "IGKV",
+                               str_detect(gu_ighv_long$Names, "IGLV") ~ "IGLV", 
+                               TRUE ~ gu_ighv_long$Names)
+
+gu_ighv_long$condition <- immdata$meta$condition[match(gu_ighv_long$Sample, immdata$meta$Sample)]
+
+p5 <- gu_ighv_long %>%
+  ggplot(aes(x = Names, y = Count, fill = condition)) +
+  geom_bar(stat = "summary", position = "dodge", colour = "black", fun = "mean") +
+  facet_wrap(~Gene, scales = "free_x")+
+  scale_fill_brewer(palette = "Paired") +
+  #scale_y_continuous(breaks = seq(0, 50, by = 10)) + 
+  labs(
+    x = "",
+    y = "Allele Fraction",
+    title = "",
+    fill = ""
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 90, size = 8),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.title.y = element_text(size = 14))
+
+p5
+
+ggsave("figures/IGHV_gene_usage_allele.png", p5, width = 8, height = 4)
+
+```
+
+
+##IGHG gene usage 
+
+
+```{r gene_usage_IGHV_igg}
+
+gu_ighv_igg <- geneUsage(
+immdata_ibm_igg$data,
+.gene = "hs.IGHV",
+.ambig = "inc",
+.type = "allele",
+.norm = TRUE
+)
+
+gu_ighv_igg_long <- gu_ighv_igg %>%
+  pivot_longer(
+    cols = -Names,
+    names_to = "Sample",
+    values_to = "Count"
+  ) %>% drop_na(Count)
+
+gu_ighv_igg_long$Gene <- case_when(str_detect(gu_ighv_igg_long$Names, "IGHV") ~ "IGHV", 
+                               str_detect(gu_ighv_igg_long$Names, "IGKV") ~ "IGKV",
+                               str_detect(gu_ighv_igg_long$Names, "IGLV") ~ "IGLV", 
+                               TRUE ~ gu_ighv_igg_long$Names)
+
+p1 <- gu_ighv_igg_long %>%
+  ggplot(aes(x = Names, y = Count, fill = Sample)) +
+  geom_bar(stat = "summary", position = "stack", colour = "black", fun = "mean") +
+  facet_wrap(~Gene, scales = "free_x")+
+  scale_fill_brewer(palette = "Paired") +
+  #scale_y_continuous(breaks = seq(0, 50, by = 10)) + 
+  labs(
+    x = "",
+    y = "Allele Fraction",
+    title = "",
+    fill = ""
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 90, size = 8),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.title.y = element_text(size = 14))
+
+p1
+
+ggsave("figures/IGHV_gene_usage_IGG.png", p1, width = 8, height = 4)
+
+```
+
+```{r gene_usage_IGHV_igm}
+gu_ighv_igm <- geneUsage(
+immdata_ibm_igm$data,
+.gene = "hs.IGHV",
+.ambig = "inc",
+.type = "allele",
+.norm = TRUE
+)
+
+gu_ighv_igm_long <- gu_ighv_igm %>%
+  pivot_longer(
+    cols = -Names,
+    names_to = "Sample",
+    values_to = "Count"
+  ) %>% drop_na(Count)
+
+gu_ighv_igm_long$Gene <- case_when(str_detect(gu_ighv_igm_long$Names, "IGHV") ~ "IGHV", 
+                               str_detect(gu_ighv_igm_long$Names, "IGKV") ~ "IGKV",
+                               str_detect(gu_ighv_igm_long$Names, "IGLV") ~ "IGLV", 
+                               TRUE ~ gu_ighv_igm_long$Names)
+
+p2 <- gu_ighv_igm_long %>%
+  ggplot(aes(x = Names, y = Count, fill = Sample)) +
+  geom_bar(stat = "summary", position = "stack", colour = "black", fun = "mean") +
+  facet_wrap(~Gene, scales = "free_x")+
+  scale_fill_brewer(palette = "Paired") +
+  #scale_y_continuous(breaks = seq(0, 50, by = 10)) + 
+  labs(
+    x = "",
+    y = "Allele Fraction",
+    title = "",
+    fill = ""
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 90, size = 8),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.title.y = element_text(size = 14))
+
+p2
+
+ggsave("figures/IGHV_gene_usage_IGM.png", p2, width = 8, height = 4)
+```
+
+
+##IGHJ gene usage
+
+```{r gene_usage_IGHJ_igg}
+
+gu_ighj_igg <- geneUsage(
+immdata_ibm_igg$data,
+.gene = "hs.IGHJ",
+.ambig = "inc",
+.type = "allele",
+.norm = TRUE
+)
+
+gu_ighj_igg_long <- gu_ighj_igg %>%
+  pivot_longer(
+    cols = -Names,
+    names_to = "Sample",
+    values_to = "Count"
+  ) %>% drop_na(Count)
+
+gu_ighj_igg_long$Gene <- case_when(str_detect(gu_ighj_igg_long$Names, "IGHJ") ~ "IGHJ", 
+                               str_detect(gu_ighj_igg_long$Names, "IGKJ") ~ "IGKJ",
+                               str_detect(gu_ighj_igg_long$Names, "IGLJ") ~ "IGLJ", 
+                               TRUE ~ gu_ighj_igg_long$Names)
+
+p3 <- gu_ighj_igg_long %>%
+  ggplot(aes(x = Names, y = Count, fill = Sample)) +
+  geom_bar(stat = "summary", position = "stack", colour = "black", fun = "mean") +
+  facet_wrap(~Gene, scales = "free_x")+
+  scale_fill_brewer(palette = "Paired") +
+  #scale_y_continuous(breaks = seq(0, 50, by = 10)) + 
+  labs(
+    x = "",
+    y = "Allele Fraction",
+    title = "",
+    fill = ""
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 90, size = 8),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.title.y = element_text(size = 14))
+
+p3
+
+ggsave("figures/IGHJ_gene_usage_IGG.png", p3, width = 8, height = 4)
+
+```
+
+```{r gene_usage_IGHJ_igm}
+
+gu_ighj_igm <- geneUsage(
+immdata_ibm_igm$data,
+.gene = "hs.IGHJ",
+.ambig = "inc",
+.type = "allele",
+.norm = TRUE
+)
+
+gu_ighj_igm_long <- gu_ighj_igm %>%
+  pivot_longer(
+    cols = -Names,
+    names_to = "Sample",
+    values_to = "Count"
+  ) %>% drop_na(Count)
+
+gu_ighj_igm_long$Gene <- case_when(str_detect(gu_ighj_igm_long$Names, "IGHJ") ~ "IGHJ", 
+                               str_detect(gu_ighj_igm_long$Names, "IGKJ") ~ "IGKJ",
+                               str_detect(gu_ighj_igm_long$Names, "IGLJ") ~ "IGLJ", 
+                               TRUE ~ gu_ighj_igm_long$Names)
+
+p4 <- gu_ighj_igm_long %>%
+  ggplot(aes(x = Names, y = Count, fill = Sample)) +
+  geom_bar(stat = "summary", position = "stack", colour = "black", fun = "mean") +
+  facet_wrap(~Gene, scales = "free_x")+
+  scale_fill_brewer(palette = "Paired") +
+  #scale_y_continuous(breaks = seq(0, 50, by = 10)) + 
+  labs(
+    x = "",
+    y = "Allele Fraction",
+    title = "",
+    fill = ""
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 90, size = 8),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.title.y = element_text(size = 14))
+
+p4
+
+ggsave("figures/IGHJ_gene_usage_IGM.png", p4, width = 8, height = 4)
+
+
+```
+
+```{r gene_usage_IGHJ}
+
+gu_ighj <- geneUsage(
+immdata_ibm$data,
+.gene = "hs.IGHJ",
+.ambig = "inc",
+.type = "allele",
+.norm = TRUE
+)
+
+p3 <- vis(gu_ighj) + labs (x = "", title = "")
+
+
+ggsave("figures/IGHJ_gene_usage.png", p3, width = 6, height = 4)
+
+```
+
+```{r IGHD_gene_usage}
+
+names(df_combined)
+
+table(df_combined[df_combined$condition == "IBM", ]$d_call)
+
+nrow(df_combined[df_combined$condition == "IBM", ])
+
+172/326
+
+```
+
+
+
+
+
+##BCR clustering 
+
+```{r bcr_clustering}
+
+immdata_ibm <- repFilter(immdata, .method = "by.meta", .query = list(condition = include("IBM")))
+
+dist <- seqDist(immdata_ibm$data, .col = 'CDR3.aa', .method = 'lv',
+ .group_by = c("V.name", "J.name"), .group_by_seqLength = F, .trim_genes = TRUE)
+
+immdata_ibm$data <- seqCluster(immdata_ibm$data, dist, .perc_similarity = 0.5)
+
+clustBCR <- immdata_ibm$data
+
+clustBCR <- lapply(names(clustBCR), function(sample_name) {
+  df <- clustBCR[[sample_name]]  
+  df %>% mutate(sample = sample_name)  
+}) %>% bind_rows()  
+
+clustBCR <- clustBCR %>% group_by(Cluster, sample) %>% summarise(cluster_size = n())
+
+mk_hist <- function(clust_dt) {
+  return(ggplot(clust_dt, aes(x=cluster_size)) + geom_histogram( binwidth=1, fill="#69b3a2", color="#e9ecef", alpha=0.9) +
+           theme_bw() +
+           labs(x = "Cluster size",
+                y = "Count",
+                title = ''))}
+
+p7 <- mk_hist(clustBCR) #distribution of clusters
+
+p7
+
+ggsave("figures/bcr_cluster_size.png",p7, width = 8, height = 6, dpi = 300)
+
+
+
+```
+
+```{r plot_bcr_clusters_by_sample}
+
+p_clust_size <- ggplot(clustBCR, aes(x = sample, y = cluster_size)) +
+  geom_boxplot(width = 0.5, 
+               #outlier.shape = NA
+               ) +
+  labs(title = "", x = "", y = "Cluster size", shape = "Sample") +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(size = 12),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.title.y = element_text(size = 12)
+  )
+
+p_clust_size
+
+ggsave("figures/bcr_clusters.png",p_clust_size, width = 8, height = 6, dpi = 300)
+```
+
+##Combinations of heavy chain V and J segments 
+
+```{r heavy_V_J_heatmap}
+
+if (!requireNamespace("pheatmap", quietly = TRUE))
+    install.packages("pheatmap")
+
+library(pheatmap)
+library(tibble)
+
+library(RColorBrewer)
+
+gene_counts_heavy <- df_combined %>% 
+  filter(condition == "IBM") %>% 
+  filter(chain_type == "heavy") %>%
+  count(v_call, j_call) %>%
+  pivot_wider(names_from = j_call, values_from = n, values_fill = 0)
+
+count_matrix <- as.matrix(gene_counts_heavy[,-1])
+rownames(count_matrix) <- gene_counts_heavy$v_call
+
+vj_heatmap_heavy <- pheatmap(count_matrix,
+         cluster_rows = TRUE,
+         cluster_cols = TRUE,
+         color = colorRampPalette(brewer.pal(9, "Oranges"))(100),
+         fontsize = 10,
+         main = "")
+
+
+ggsave("figures/vj_heatmap_heavy.png", vj_heatmap_heavy, width = 8, height = 8)
+
+
+```
+
+##Combinations of light chain V and J segments
+
+```{r light_V_J_heatmap}
+
+gene_counts_light <- df_combined %>% 
+  filter(condition == "IBM") %>% 
+  filter(chain_type != "heavy") %>%
+  count(v_call, j_call) %>%
+  pivot_wider(names_from = j_call, values_from = n, values_fill = 0)
+
+#counting IGKV and IGLV genes within light chain
+
+gene_counts_light %>% 
+  filter(str_starts(v_call, "IGK"))
+
+count_matrix <- as.matrix(gene_counts_light[,-1])
+rownames(count_matrix) <- gene_counts_light$v_call
+
+vj_heatmap_light <- pheatmap(count_matrix,
+         cluster_rows = TRUE,
+         cluster_cols = TRUE,
+         color = colorRampPalette(brewer.pal(9, "Oranges"))(100),
+         fontsize = 10,
+         main = "")
+
+
+ggsave("figures/vj_heatmap_light.png", vj_heatmap_light, width = 8, height = 8)
+
+```
+
+###HCDR3 analysis
+
+```{r cdr3_length}
+
+cdr3_len_aa <- repExplore(
+immdata$data,
+.method = "len",
+.col = "aa",
+.coding = TRUE) 
+
+cdr3_len_aa$condition <- immdata$meta$condition[match(cdr3_len_aa$Sample, immdata$meta$Sample)]
+
+cdr3_len_aa %>% filter(condition == "IBM") %>% summary(length)
+cdr3_len_aa %>% filter(condition == "HC") %>% summary(length)
+
+library(ggpubr)
+
+my_comparisons_cdr3 <- list(
+  c("IBM", "HC"))
+
+
+cdr3_len_aa$condition <- factor(cdr3_len_aa$condition, levels = c("IBM", "HC"))
+
+summary_means <- cdr3_len_aa %>%
+  group_by(condition) %>%
+  summarise(
+    mean_length = mean(Length, na.rm = TRUE),
+    sd_length   = sd(Length, na.rm = TRUE),
+    n           = n(),
+    sem_length  = sd_length / sqrt(n)
+  )
+
+summary_means
+
+ggplot(cdr3_len_aa, aes(x = Length, fill = condition)) + geom_histogram()
+
+
+p5 <- ggplot(cdr3_len_aa, aes(x = condition, y = Length, fill = condition)) +
+  geom_boxplot() +
+  labs(title = "", x = "", y = "HCDR3 Length (aa)", fill = "") +
+  stat_compare_means(comparisons = my_comparisons_cdr3,
+                     method = "t.test")+
+  theme_bw()+
+  theme(
+    axis.text.x = element_text(size = 12),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.title.y = element_text(size = 12))
+
+p5
+
+ggsave("figures/cdr3_length.png", p5, width = 6, height = 4)
+
+```
+
+```{r cdr3_length_isotype}
+
+cdr3_len_aa_iso <- repExplore(
+immdata_ibm$data,
+.method = "len",
+.col = "aa",
+.coding = TRUE) 
+
+cdr3_len_aa_iso$isotype <- gsub("^.*(.{3})$", "\\1", cdr3_len_aa_iso$Sample)
+
+cdr3_len_aa_iso$isotype <- as.factor(cdr3_len_aa_iso$isotype)
+
+my_comparisons_cdr3_iso <- list(
+  c("IgG", "IgM"))
+
+p6 <- ggplot(cdr3_len_aa_iso, aes(x = isotype, y = Length)) +
+  geom_boxplot() +
+  geom_jitter(aes(shape = Sample))+
+  labs(title = "", x = "", y = "HCDR3 Length (aa)", fill = "") +
+  stat_compare_means(comparisons = my_comparisons_cdr3_iso,
+                     method = "t.test")+
+  theme_bw()+
+  theme(
+    axis.text.x = element_text(size = 12),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.title.y = element_text(size = 12))
+
+
+p6
+
+ggsave("figures/cdr3_length_iso.png", p6, width = 6, height = 4)
+```
+
+##Repertoire clonality analysis
+
+```{r clonality_volume}
+
+exp_vol <- repExplore(immdata$data, .method = "volume", .col = "aa")
+
+p_vol <- vis(exp_vol, .by = c("condition"), .meta = immdata$meta)
+
+p_vol
+
+```
+
+
+
+```{r rep_clonal_space}
+
+clonality_all <- repClonality(immdata$data, .method = "homeo", .perc = 100) 
+
+p_clonality <- clonality_all %>%
+  vis() +
+  theme(axis.title.x = element_blank()) 
+  #labs(title = "", subtitle = "")
+
+p_clonality
+
+
+```
+
+```{r combined_clonality_figure}
+
+clon_analysis <- p_vol + p_clonality
+
+ggsave("figures/clonality.png", clon_analysis, width = 12, height = 6)
+
+```
+
+##Public Repertoire Analysis
+
+```{r rep_overlap_ibm}
+
+rep_ov_ibm <- repOverlap(immdata_ibm$data, .col = "aa", .method = "public", .verbose = F, .force.matrix = TRUE)
+
+p7 <- rep_ov_ibm %>% vis() + ggtitle("") + theme(
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()
+  )
+
+p7
+
+ggsave("figures/rep_overlap_ibm.png", p7, width = 6, height = 4)
+
+```
+
+
+```{r pub_rep_ibm}
+
+if (!requireNamespace("stringdist", quietly = TRUE))
+    install.packages("stringdist")
+
+library(stringdist)
+library(xtable)
+
+#identify public clones between IBM patients
+
+pub_rep_ibm <- pubRep(
+immdata_ibm$data,
+.col = "aa+v+j",
+.quant = "count",
+.coding = TRUE,
+.min.samples = 2,
+.max.samples = NA,
+.verbose = TRUE
+)
+
+xtable(pub_rep_ibm, caption = "Public repertoire of IBM B cell receptor clones", label = "tab:public_seq")
+
+```
+
+
+```{r public_seq1_analysis}
+
+pub_seq1 <- pub_rep_ibm$CDR3.aa[1]
+
+df_combined <- df_combined %>% mutate(cdr3_aa = as.character(cdr3_aa))
+
+df_combined <- df_combined %>%
+  mutate(distance = stringdist(cdr3_aa, pub_seq1, method = "lv"))
+
+range(df_combined$distance)
+
+#Identify closely-related sequences among IBM and HC repertoires
+
+similar_pub_seq1 <- df_combined %>% filter(distance <= 4) %>% select(sample, cdr3_aa, clone_id, v_call, j_call, duplicate_count, cell_id)  # Adjust threshold as needed
+
+```
+
+
+
+```{r pub_seq1_alignment}
+
+library(Biostrings)
+library(msa)
+library(ggseqlogo)
+
+sequence_names <- paste0("Seq", seq_len(nrow(similar_pub_seq1)), "_", similar_pub_seq1$sample, "_", gsub("\\*00", "", similar_pub_seq1$v_call),"_", gsub("\\*00", "", similar_pub_seq1$j_call))
+
+# Convert to AAStringSet
+hcdr3_aa1 <- AAStringSet(similar_pub_seq1$cdr3_aa)
+
+names(hcdr3_aa1) <- sequence_names
+
+# Align with ClustalW (or ClustalOmega/MUSCLE)
+hcdr3_alignment1 <- msa(hcdr3_aa1, method = "Muscle")
+
+msaPrettyPrint(hcdr3_alignment1,
+               output = "pdf",           
+               showNames = "left",
+               askForOverwrite = FALSE,
+               verbose = TRUE,
+               showConsensus = "none",
+               file = "figures/msa_seq1_align.pdf")
+
+```
+
+
+```{r pub_seq2}
+
+pub_seq2 <- pub_rep_ibm$CDR3.aa[2]
+
+df_combined <- df_combined %>%
+  mutate(distance2 = stringdist(cdr3_aa, pub_seq2, method = "lv"))
+
+range(df_combined$distance2)
+
+similar_pub_seq2 <- df_combined %>% filter(distance2 <= 3) %>% select(sample, cdr3_aa, clone_id, v_call, j_call, duplicate_count, cell_id) 
+
+sequence_names2 <- paste0("Seq", seq_len(nrow(similar_pub_seq2)), "_", similar_pub_seq2$sample, "_", gsub("\\*00", "", similar_pub_seq2$v_call),"_", gsub("\\*00", "", similar_pub_seq2$j_call))
+
+# Convert to AAStringSet
+hcdr3_aa2 <- AAStringSet(similar_pub_seq2$cdr3_aa)
+
+names(hcdr3_aa2) <- sequence_names2
+
+# Align with ClustalW (or ClustalOmega/MUSCLE)
+hcdr3_alignment2 <- msa(hcdr3_aa2, method = "Muscle")
+
+msaPrettyPrint(hcdr3_alignment2,
+               output = "pdf",           
+               showNames = "left",
+               askForOverwrite = FALSE,
+               verbose = TRUE,
+               showConsensus = "none",
+               file = "figures/msa_seq2_align.pdf")
+
+```
+
+
+```{r hcdr3_seq_diversity}
+
+seqs <- df_combined %>% filter(condition == "IBM") %>% 
+  filter(str_starts(v_call, "IGHV")) %>%
+  select(v_call, j_call, d_call, cdr3_aa, clone_id, sample)
+
+hcdr3_counts <- seqs %>%
+  count(sample, clone_id, name = "n_seqs")
+
+p9 <- ggplot(hcdr3_counts, aes(x = sample, y = n_seqs, fill = clone_id)) +
+  geom_col() +
+  labs(
+    title = "",
+    x = "",
+    y = "Number of HCDR3 sequences"
+  ) +
+  theme_minimal() +
+  theme(#axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "none")
+
+p9
+
+ggsave("figures/hcdr3_diversity.png", p9, width = 6, height = 4)
+
+```
+
+```{r igg_hcdr3_alignment}
+
+library(Biostrings)
+
+igg_seqs <- df_combined %>%
+  filter(condition == "IBM") %>%
+  filter(isotype == "IgG") %>%
+  filter(str_starts(v_call, "IGHV")) %>%
+  select(sample, clone_id, cdr3_aa)
+
+unique_clones <- igg_seqs %>%
+  group_by(sample, clone_id) %>%
+  summarise(cdr3_aa = unique(cdr3_aa)[1], .groups = "drop")
+
+#add sequence names
+unique_clones <- unique_clones %>%
+  mutate(seq_name = paste0(sample, "_", clone_id))
+
+#convert to FASTA format
+seqs_fasta <- AAStringSet(unique_clones$cdr3_aa)
+names(seqs_fasta) <- unique_clones$seq_name
+
+#write to FASTA file. Use the file as input for SnapGene protein alignment
+writeXStringSet(seqs_fasta, filepath = "output_files/unique_ibm_IgG_clones.fasta")
+
+```
+
+
+```{r P1_IgG_hcdr3_alignment}
+
+#Confirm HCDR3 diversity within an individual patient 
+
+library(Biostrings)  
+
+#select IGHV sequences for one sample
+
+igg_seqs_p1 <- df_combined %>%
+  filter(condition == "IBM") %>%
+  filter(isotype == "IgG") %>%
+  filter(sample == "P1_IgG") %>% 
+  filter(str_starts(v_call, "IGHV")) %>%
+  select(sample, clone_id, cdr3_aa)
+
+#keep one unique sequence if multiple are present
+unique_clones_p1 <- igg_seqs_p1 %>%
+  group_by(sample, clone_id) %>%
+  summarise(cdr3_aa = unique(cdr3_aa)[1], .groups = "drop")
+
+unique_clones_p1 <- unique_clones_p1 %>%
+  mutate(seq_name = paste0("seq", "_", clone_id))
+
+#Convert to FASTA
+seqs_fasta_p1 <- AAStringSet(unique_clones_p1$cdr3_aa)
+
+names(seqs_fasta_p1) <- unique_clones_p1$seq_name
+
+#Write to FASTA file
+writeXStringSet(seqs_fasta_p1, filepath = "output_files/unique_ibm_IgG_p1_clones.fasta")
+
+```
+
+#Looking for short public motifs within HCDR3 loops 
+
+```{r k_mers_ighv}
+
+immdata_ibm_ighv <- repFilter(immdata_ibm_igg, "by.clonotype", 
+                              list(V.name = include("IGHV")), 
+                              .match = "substring")
+
+kmers_4 <- getKmers(immdata_ibm_ighv$data, 4, .coding = T)
+
+sub_kmers <- kmers_4[complete.cases(kmers_4), ]
+
+vis(sub_kmers)
+
+```
+
+```{r light_cdr3}
+
+immdata_ibm_light <- repFilter(immdata_ibm, "by.clonotype", 
+                              list(V.name = exclude("IGHV")), 
+                              .match = "substring")
+
+light_cdr3 <- df_combined %>%
+  filter(condition == "IBM") %>%
+  filter(!str_starts(v_call, "IGHV")) %>%
+  select(sample, clone_id, cdr3_aa)
+
+#keep one unique sequence if multiple are present
+unique_clones_light <- light_cdr3 %>%
+  distinct(cdr3_aa)
+
+#Convert to FASTA
+seqs_fasta_light <- AAStringSet(unique_clones_light$cdr3_aa)
+names(seqs_fasta_light) <- paste0("seq", seq_along(seqs_fasta_light))
+
+#Write to FASTA file
+writeXStringSet(seqs_fasta_light, filepath = "output_files/unique_ibm_light_cdr3.fasta")
+
+```
+
+
+##Aligning sequences within a clonal lineage
+
+In the Immunarch package, the function repAlignLineage aligns sequences within clonal lineages. This function requires Clustal W app to be installed. The app could be downloaded here: http://www.clustal.org/download/current/, or installed via your system package manager (such as apt or dnf).
+
+    For Ubuntu, check this guide: https://www.howtoinstall.me/ubuntu/18-04/clustalw/
+
+sudo apt update
+sudo apt install clustalw
+
+    For Windows, download and run clustalw-x.x-win.msi
+    
+    
+```{r installing_clustalW2}
+
+#Uncomment the code below to add ClustalW2 to the PATH and test and installation.
+
+
+# Sys.setenv(PATH = paste("C:/Program Files (x86)/ClustalW2", Sys.getenv("PATH"), sep = ";"))
+# 
+# system("clustalw2 -help")
+
+```
+
+
+```{r germline_alignments}
+
+immdata_ibm$data <- immdata_ibm$data %>% repGermline(.threads = 1) #always run 1 thread on Windows
+
+#uncomment to test if code ran
+#immdata_ibm$data$P1_IgG$Germline.sequence[1]
+
+germline_alignments <- immdata_ibm$data %>% repAlignLineage(.min_lineage_sequences = 2, .align_threads = 1)
+
+#uncomment to test if code ran
+#germline_alignments$P1_IgG$Cluster[1]
+
+
+```
+    
+
+```{r alignments_p1_igg}
+
+#optionally, save selected alignments as a pdf
+
+pdf("figures/germline_alignments/P1_IgG.pdf", width = 12, height = 8)
+
+for (i in seq_along(germline_alignments$P1_IgG$Alignment)) {
+  image(germline_alignments$P1_IgG$Alignment[[i]], grid = TRUE)
+}
+
+dev.off()
+
+```
+
+
+```{r alignments_p1_igm}
+
+pdf("figures/germline_alignments/P1_IgM.pdf", width = 12, height = 8)
+
+for (i in seq_along(germline_alignments$P1_IgM$Alignment)) {
+  image(germline_alignments$P1_IgM$Alignment[[i]], grid = TRUE)
+}
+
+dev.off()
+
+```
+
+```{r alignments_p28_igg}
+
+pdf("figures/germline_alignments/P28_IgG.pdf", width = 12, height = 8)
+
+for (i in seq_along(germline_alignments$P28_IgG$Alignment)) {
+  image(germline_alignments$P28_IgG$Alignment[[i]], grid = TRUE)
+}
+
+dev.off()
+
+```
+
+```{r alignments_p28_igm}
+
+pdf("figures/germline_alignments/P28_IgM.pdf", width = 12, height = 8)
+
+for (i in seq_along(germline_alignments$P28_IgM$Alignment)) {
+  image(germline_alignments$P28_IgM$Alignment[[i]], grid = TRUE)
+}
+
+dev.off()
+
+```
+
+
+```{r alignments_p34_igm}
+
+pdf("figures/germline_alignments/P34_IgM.pdf", width = 12, height = 8)
+
+for (i in seq_along(germline_alignments$P34_IgM$Alignment)) {
+  image(germline_alignments$P34_IgM$Alignment[[i]], grid = TRUE)
+}
+
+dev.off()
+
+```
+
+##Phylogenetic analysis
+
+This function requires PHYLIP app to be installed. The app can be downloaded here: https://evolution.genetics.washington.edu/phylip/getme-new1.html, or could be installed with your system package manager (such as apt or dnf).
+
+    For Ubuntu, follow the installation guide (https://zoomadmin.com/HowToInstall/UbuntuPackage/phylip ):
+
+sudo apt-get update -y
+sudo apt-get install -y phylip
+
+    For Windows:
+        Download a Zip archive (https://evolution.genetics.washington.edu/phylip/install.html).
+        Extract the archive into a folder.
+        Add the folder to the PATH (https://www.architectryan.com/2018/03/17/add-to-the-path-on-windows-10/)
+```{r install_phylip}
+
+#Uncomment the code below to add Phylip to the PATH and test and installation.
+
+#Sys.setenv(PATH = paste("C:/Users/natal/OneDrive/Documents/phylip-3.698/exe", Sys.getenv("PATH"), sep = ";"))
+
+
+#system("neighbor - help")
+
+#installation successfull if you see this output: 
+#neighbor.exe: can't find input file "infile"
+#Please enter a new file name> 
+
+#ERROR: Unexpected end-of-file.
+
+#Press enter to quit.
+#[1] 65535
+
+```
+
+```{r clonal_trees}
+
+#optionally, subset the alignment to top 50 sequences
+#germline_alignments <- lapply(germline_alignments, function(x) head(x, 50))
+
+
+clone_trees <- germline_alignments %>%
+  repClonalFamily(.threads = 1, .nofail = TRUE)
+
+# Loop over all samples in clone_trees and save the phylogenetic trees as images
+
+for (sample_name in names(clone_trees)) {
+  tree_list <- clone_trees[[sample_name]]$TreeStats
+  
+  for (i in seq_along(tree_list)) {
+    
+    tree_plot <- vis(tree_list[[i]])
+    filename <- paste0("figures/tree_images/", sample_name, "_tree_", i, ".png")
+    ggsave(filename, plot = tree_plot, width = 6, height = 6, dpi = 300)
+  }
+}
+
+
+```
+
+```{r tree_trunc_lengths}
+
+trunk_list <- lapply(names(clone_trees), function(name) {
+  df <- clone_trees[[name]]
+  df_sub <- df[, c('Cluster', 'Trunk.Length')]
+  df_sub$Sample <- name  
+  df_sub
+})
+
+names(trunk_list) <- names(clone_trees)
+
+trunk_combined <- do.call(rbind, trunk_list)
+
+mean_trunk_len <- mean(trunk_combined$Trunk.Length)
+
+trunk_combined %>% group_by(Sample) %>% 
+  summarise(mean_len = mean(Trunk.Length))
+
+
+rownames(trunk_combined) <- NULL
+
+library(ggplot2)
+
+my_comparisons_trunk <- list(
+  c("P1_IgG", "P1_IgM"),
+  c("P28_IgG", "P28_IgM")
+)
+
+
+p9 <- ggplot(trunk_combined, aes(x = Sample, y = Trunk.Length)) +
+  geom_boxplot(outlier.shape = NA) +  
+  geom_jitter(width = 0.2, size = 1, alpha = 0.6) +  
+  stat_compare_means(
+    comparisons = my_comparisons_trunk,
+    method = "t.test",
+    label = "p.format",
+    hide.ns = FALSE
+  ) +  
+  labs(
+    title = "",
+    x = "",
+    y = "Trunk Length"
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 14), 
+    axis.title.y = element_text(size = 14),
+    plot.title = element_text(hjust = 0.5)
+  )
+
+p9
+
+
+ggsave("figures/trunk_length.png", p9, width = 8, height = 6, dpi = 300)
+
+
+
+```
+
+
+```{r trunk_length_corr_with_age}
+
+trunk_with_meta <- trunk_combined %>%
+  left_join(immdata_ibm$meta, by = "Sample")
+
+trunk_with_meta$isotype <- case_when(str_detect(trunk_with_meta$Sample, "IgG") ~ "IgG", 
+                                     str_detect(trunk_with_meta$Sample, "IgM") ~ "IgM", 
+                                     TRUE ~ "NA")
+
+ighv_trunk <- trunk_with_meta %>% filter(grepl("IGHV", Cluster))
+
+p10 <- ggplot(ighv_trunk, aes(x = age, y = Trunk.Length)) +
+  geom_point(alpha = 0.7) +
+  geom_smooth(method = "lm", se = TRUE, colour = "blue") +
+  #facet_wrap(~ isotype) + 
+  labs(
+    title = "",
+    x = "Age (years)",
+    y = "IGHV Trunk Length (nt)"
+  ) +
+  theme_bw()
+
+p10
+
+
+ggsave("figures/trunk_age.png", p10, width = 8, height = 6, dpi = 300)
+
+```
+
+```{r trunk_length_corr_with_disease_duration}
+
+p11 <- ggplot(ighv_trunk, aes(x = disease_duration, y = Trunk.Length)) +
+  geom_point(alpha = 0.7) +
+  geom_smooth(method = "lm", se = TRUE, colour = "blue") +
+  #facet_wrap(~ isotype, scales = "free_x") + 
+  labs(
+    title = "",
+    x = "Disease Duration from diagnosis (years)",
+    y = "IGHV Trunk Length (nt)"
+  ) +
+  theme_bw()
+
+p11
+
+
+ggsave("figures/trunk_duration.png", p11, width = 8, height = 6, dpi = 300)
+```
+
+#Somatic Hypermutations
+
+```{r shm_mutations_3_33_clone}
+
+shm_data <- clone_trees %>% repSomaticHypermutation(.threads = 1, .nofail = TRUE)
+
+cols <- c('Clone.ID', 'Substitutions', 'Insertions', 'Deletions', 'Mutations', 'Mutation.Rate', 'Cluster')
+
+shm_list <- lapply(names(shm_data), function(name) {
+  df <- shm_data[[name]]
+  df$Mutation.Rate <- df$Mutations / (nchar(df$Sequence) - nchar(df$CDR3.nt))
+  df_sub <- df[, cols]
+  df_sub$Sample <- name  
+  df_sub
+})
+
+names(shm_list) <- names(shm_data)
+
+shm_combined <- do.call(rbind, shm_list)
+
+
+rownames(shm_combined) <- NULL
+
+shm_data$P1_IgM %>% filter(grepl("IGHV3-33", Cluster))
+
+shm_data$P1_IgG
+
+shm_data$P1_IgM[10,]
+
+shm_data$P1_IgM[which(grepl("IGHV3-33", shm_data$P1_IgM$Cluster)), ] 
+
+png("figures/alignment_P1_IgM_10.png", width = 800, height = 400)  
+image(shm_data$P1_IgM$Germline.Alignment.V[[10]], grid = TRUE)
+dev.off()
+
+```
+
+
+```{r shm_subs}
+
+library(ggpubr)
+
+shm_combined$Sample <- factor(shm_combined$Sample)
+
+levels(shm_combined$Sample)
+
+my_comparisons <- list(
+  c("P1_IgG", "P1_IgM"),
+  c("P28_IgG", "P28_IgM")
+)
+
+
+p15 <- ggplot(shm_combined, aes(x = Sample, y = Substitutions)) +
+  geom_boxplot() +  
+  geom_jitter(width = 0.2, size = 1, alpha = 0.6) +  
+  stat_compare_means(
+    comparisons = my_comparisons,
+    method = "t.test",
+    label = "p.format",
+    hide.ns = FALSE
+  ) +  
+  labs(
+    title = "",
+    x = "",
+    y = "Number of substitutions"
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 14), 
+    axis.title.y = element_text(size = 14),
+    plot.title = element_text(hjust = 0.5)
+  )
+
+
+p15
+
+ggsave("figures/shm_subs.png", p15, width = 8, height = 6, dpi = 300)
+
+```
+
+```{r shm_del}
+
+
+p16 <- ggplot(shm_combined, aes(x = Sample, y = Deletions)) +
+  geom_boxplot() +  
+  geom_jitter(width = 0.2, size = 1, alpha = 0.6) +  
+  labs(
+    title = "",
+    x = "",
+    y = "Number of deletions/insertions"
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 14), 
+    axis.title.y = element_text(size = 14),
+    plot.title = element_text(hjust = 0.5)
+  )
+
+
+p16
+
+ggsave("figures/shm_del.png", p16, width = 8, height = 6, dpi = 300)
+
+```
+
+```{r shm_mutation_rate}
+
+
+p17 <- ggplot(shm_combined, aes(x = Sample, y = Mutation.Rate*100)) +
+  geom_boxplot() +  
+  geom_jitter(width = 0.2, size = 1, alpha = 0.6) +  
+  stat_compare_means(
+    comparisons = my_comparisons,
+    method = "t.test",
+    label = "p.format",
+    hide.ns = TRUE
+  ) +  
+  labs(
+    title = "",
+    x = "",
+    y = "Mutation rate (%)"
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 14), 
+    axis.title.y = element_text(size = 14),
+    plot.title = element_text(hjust = 0.5)
+  )
+
+
+p17
+
+ggsave("figures/shm_mut_rate.png", p17, width = 8, height = 6, dpi = 300)
+
+```
+
+##Comparison of anti-cN1A CDR3 sequences with public datasets downloaded from https://opig.stats.ox.ac.uk/webapps/oas/
+
+```{r public_light_cdr3_plot}
+
+pub_light <- read.csv("Light_chain_matches.csv")
+
+pub_light_filtered <- pub_light %>% filter(cdr3_aa_light %in% df_combined$cdr3_aa)
+
+light_long <- pub_light_filtered %>%
+  pivot_longer(cols = c(Disease, Vaccine), 
+               names_to = "Category", 
+               values_to = "Group")
+
+table(light_long$Group)
+
+light_long <- light_long %>%
+  mutate(Group = case_when(
+    Group == "Comirnaty" ~ "SARS-COV-2 VAX",
+    Group == "Comirnaty/Comirnaty/Comirnaty" ~ "SARS-COV-2 VAX",
+    Group == "Comirnaty/Comirnaty" ~ "SARS-COV-2 VAX",
+    Group == "COVID-19/Comirnaty" ~ "SARS-COV-2/SARS-COV-2 VAX",
+    Group == "Vaccine convalescent" ~ "SARS-COV-2 VAX",
+    Group == "Vaxzevria/Comirnaty" ~ "SARS-COV-2 VAX",
+    Group == "Vaxzevria" ~ "SARS-COV-2 VAX",
+    Group == "None" ~ "Healthy Control",
+    Group == "Seasonal-influenza-vaccine" ~ "Seasonal FLU VAX",
+    TRUE ~ Group
+  ))
+
+
+```
+
+
+```{r matching_light_cdr3_heatmap}
+
+if (!requireNamespace("patchwork", quietly = TRUE))
+    install.packages("patchwork")
+
+library(patchwork)
+
+
+# Get shared order of cdr3_aa_light
+cdr3_levels <- light_long %>%
+  count(cdr3_aa_light, sort = TRUE) %>%
+  pull(cdr3_aa_light)
+
+# Apply this consistent factor to all relevant data
+light_long <- light_long %>%
+  mutate(cdr3_aa_light = factor(cdr3_aa_light, levels = cdr3_levels))
+
+tile_data <- light_long %>%
+  count(Group, cdr3_aa_light)
+
+presence_data <- light_long %>%
+  group_by(cdr3_aa_light, sample) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  mutate(present = ifelse(n > 0, 1, 0))
+
+tile_df <- merge(tile_data, presence_data, by = "cdr3_aa_light")
+
+# Now factor again for safety (optional redundancy)
+tile_df$cdr3_aa_light <- factor(tile_df$cdr3_aa_light, levels = cdr3_levels)
+
+library(patchwork)
+
+# Keep x-axis on main_plot
+main_plot <- ggplot(tile_df, aes(x = cdr3_aa_light, y = Group, fill = n.x)) +
+  geom_tile(color = "white") +
+  scale_fill_gradientn(colours = colorRampPalette(brewer.pal(9, "Oranges"))(10000)) +
+  theme_minimal(base_size = 10) +
+  labs(x = "", y = "", fill = "Value") +
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5),
+    panel.grid = element_blank(),
+    plot.margin = margin(0, 5, 0, 5)
+  )
+
+# Fully remove x-axis from add_plot
+add_plot <- ggplot(tile_df, aes(x = cdr3_aa_light, y = sample, fill = factor(present))) +
+  geom_tile(color = "white") +
+  scale_fill_manual(values = c("0" = "white", "1" = "purple"), name = "") +
+  labs(x = "", y = "", fill = "") +
+  theme_void() +
+  theme(
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank(),
+    axis.title.x = element_blank(),
+    axis.text.y = element_text(size = 8),
+    legend.position = "none",
+    plot.margin = margin(0, 5, 0, 5)
+  ) +
+  coord_fixed()
+
+combined_plot <- (main_plot / add_plot) + plot_layout(heights = c(3, 1))
+
+combined_plot
+
+ggsave("figures/light_matching_pub.png", combined_plot, width = 8, height = 6)
+
+
+```
+
+##Heavy chain CDR3 matching public 
+
+```{r public_heavy_CDR3}
+
+pub_heavy <- read.csv("Heavy_chain_matches.csv")
+
+pub_heavy_filtered <- repFilter(immdata_ibm, .method = "by.clonotype", 
+                                .query = list(CDR3.aa = include(pub_heavy$cdr3_aa_heavy[1])), 
+                                .match = 'substring') #sequences are not found in the IBM dataset
+
+```
+
+
+###PAIRED sequence analysis
+
+
+```{r finding_complete_cells}
+
+df_ibm <- df_combined %>% filter(condition == "IBM")
+
+df_ibm$duplicate_count <- as.numeric(df_ibm$duplicate_count)
+
+df_ibm <- df_ibm %>% filter(duplicate_count > 1)
+
+df_ibm$barcode <- paste0(df_ibm$sample, "_", df_ibm$cell_id)
+
+df_ibm <- df_ibm %>%
+  mutate(
+    chain_type = case_when(
+      str_starts(v_call, "IGH") ~ "heavy",
+      str_starts(v_call, "IGKV") | str_starts(v_call, "IGLV") ~ "light",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(chain_type))
+
+# Count number of heavy and light chains per cell
+chain_counts <- df_ibm %>%
+  filter(chain_type %in% c("heavy", "light")) %>%
+  group_by(sample, cell_id, chain_type) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  pivot_wider(names_from = chain_type, values_from = n, values_fill = 0)
+
+normal_cells <- chain_counts %>%
+  filter(heavy == 1, light >= 1)
+
+paired <- df_ibm %>%
+  semi_join(normal_cells, by = c("sample", "cell_id")) 
+
+paired_long <- paired %>%
+  mutate(
+    chain_type = case_when(
+      str_detect(v_call, "^IGH") ~ "heavy",
+      str_detect(v_call, "^IGK") ~ "kappa",
+      str_detect(v_call, "^IGL") ~ "lambda",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(chain_type)) %>%
+  select(barcode, chain_type, v_call, cdr3_aa)
+
+
+heavy <- paired_long %>% filter(chain_type == "heavy")
+light <- paired_long %>% filter(chain_type %in% c("kappa", "lambda"))
+
+paired_counts <- inner_join(heavy, light, by = "barcode", suffix = c("_heavy", "_light")) 
+
+paired_counts <- paired_counts %>%
+  mutate(v_call_heavy_fam = str_remove(v_call_heavy, "\\*\\d+$")) %>%
+  mutate(v_call_light_fam = str_remove(v_call_light, "\\*\\d+$"))
+
+```
+
+```{r paired_heatmap}
+
+if (!requireNamespace("pheatmap", quietly = TRUE))
+    install.packages("pheatmap")
+
+
+library(pheatmap)
+library(tibble)
+
+library(RColorBrewer)
+
+breaks <- seq(0, 6, length.out = 131)
+
+paired_matrix <- paired_counts %>%
+  count(v_call_heavy_fam, v_call_light_fam) %>%
+  pivot_wider(names_from = v_call_light_fam, values_from = n, values_fill = 0) %>%
+  column_to_rownames("v_call_heavy_fam") %>%
+  as.matrix()
+
+combined_heatmap <- pheatmap(paired_matrix,
+         cluster_rows = TRUE,
+         cluster_cols = TRUE,
+         color = colorRampPalette(brewer.pal(9, "Oranges"))(100),
+         fontsize = 14,
+         main = "Anti-cN1A")
+
+combined_heatmap
+
+ggsave("figures/combined_heatmap.png", combined_heatmap, width = 8, height = 6)
+
+
+```
+
+```{r germline_heatmap_P1}
+
+p1_counts <- paired_counts %>% filter(grepl("^P1", barcode))
+
+p1_paired_matrix <- p1_counts %>%
+  count(v_call_heavy_fam, v_call_light_fam) %>%
+  pivot_wider(names_from = v_call_light_fam, values_from = n, values_fill = 0) %>%
+  column_to_rownames("v_call_heavy_fam") %>%
+  as.matrix()
+
+combined_heatmap_p1 <- pheatmap(p1_paired_matrix,
+         cluster_rows = TRUE,
+         cluster_cols = TRUE,
+         color = colorRampPalette(brewer.pal(9, "Oranges"))(100),
+         fontsize = 14,
+         main = "P1")
+
+
+ggsave("figures/p1_heatmap.png", combined_heatmap_p1, width = 8, height = 6)
+
+
+```
+
+```{r germline_heatmap_P28}
+
+p28_counts <- paired_counts %>% filter(grepl("^P28", barcode))
+
+p28_paired_matrix <- p28_counts %>%
+  count(v_call_heavy_fam, v_call_light_fam) %>%
+  pivot_wider(names_from = v_call_light_fam, values_from = n, values_fill = 0) %>%
+  column_to_rownames("v_call_heavy_fam") %>%
+  as.matrix()
+
+combined_heatmap_p28 <- pheatmap(p28_paired_matrix,
+         cluster_rows = TRUE,
+         cluster_cols = TRUE,
+         color = colorRampPalette(brewer.pal(9, "Oranges"))(100),
+         fontsize = 14,
+         main = "P28")
+
+
+ggsave("figures/p28_heatmap.png", combined_heatmap_p28, width = 8, height = 6)
+
+
+
+```
+
+```{r germline_heatmap_P34}
+
+p34_counts <- paired_counts %>% filter(grepl("^P34", barcode)) #no paired cells
+
+```
+
+```{r paired_cdr3}
+
+breaks <- seq(0, 6, length.out = 131)
+
+paired_cdr3_matrix <- paired_counts %>%
+  count(cdr3_aa_heavy, cdr3_aa_light) %>%
+  mutate(across(where(is.character), ~ na_if(., ""))) %>%  # only character columns
+  drop_na() %>%
+  pivot_wider(names_from = cdr3_aa_light, values_from = n, values_fill = 0) %>%
+  column_to_rownames("cdr3_aa_heavy") %>%
+  as.matrix()
+
+cdr3_heatmap <- pheatmap(paired_cdr3_matrix,
+         cluster_rows = TRUE,
+         cluster_cols = TRUE,
+         color = colorRampPalette(brewer.pal(9, "Oranges"))(100),
+         fontsize = 8,
+         main = "")
+
+cdr3_heatmap
+
+ggsave("figures/cdr3_heatmap.png", cdr3_heatmap, width = 12, height = 8)
+
+```
+
